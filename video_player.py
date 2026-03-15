@@ -1,15 +1,24 @@
-import platform
+"""
+Frame-scrubber video player.
+
+Extracts frames via ffmpeg (no VLC, no embedding, no OpenGL crashes).
+The ▶ Open button plays the file in the system default player (VLC/QuickTime).
+"""
+
+import io
+import subprocess
+import threading
 import tkinter as tk
 
 import customtkinter as ctk
 
 try:
-    import vlc as _vlc
-    VLC_OK = True
-except (ImportError, OSError):
-    VLC_OK = False
+    from PIL import Image, ImageTk
+    PIL_OK = True
+except ImportError:
+    PIL_OK = False
 
-_POLL_MS = 80
+_DEBOUNCE_MS = 60   # delay before firing ffmpeg after slider drag stops
 
 
 def _fmt_ms(ms: int) -> str:
@@ -19,48 +28,32 @@ def _fmt_ms(ms: int) -> str:
 
 
 class VideoPlayer(ctk.CTkFrame):
-    """Embedded VLC video player with transport controls and seek slider."""
+    """
+    Seek-based frame preview.  Drag the slider → see the frame at that time.
+    No live playback inside the app; ▶ Open launches the file externally.
+    """
 
     def __init__(self, master, on_position=None, **kw):
-        """on_position: callable(time_ms, duration_ms) fired ~12 fps while loaded."""
+        """on_position: callable(time_ms, duration_ms) called on every seek."""
         super().__init__(master, **kw)
         self._on_position = on_position
+        self._path: str | None = None
         self._dur_ms = 0
-        self._dragging = False
-        self._was_playing = False
-        self._polling = False
-        self._poll_job = None
-        self._player = None
-        self._instance = None
-        self._embedded = False
+        self._cur_ms = 0
+        self._photo = None          # keeps ImageTk ref alive
+        self._frame_job = None      # pending after() id for debounce
+        self._fetching = False      # True while ffmpeg is running
 
-        if not VLC_OK:
-            ctk.CTkLabel(
-                self,
-                text="python-vlc not installed.\nRun: pip install python-vlc",
-                text_color="gray",
-            ).pack(expand=True, pady=20)
-            self._build_controls_stub()
-            return
+        # ── canvas ───────────────────────────────────────────────
+        self._canvas = tk.Canvas(self, bg="black",
+                                  width=480, height=270,
+                                  highlightthickness=0)
+        self._canvas.pack(fill="x")
+        self._canvas.pack_propagate(False)
+        self._canvas.bind("<Configure>", lambda _: self._redraw_current())
+        self._show_placeholder("Load a video file to preview frames")
 
-        self._instance = _vlc.Instance(
-            "--quiet", "--no-video-title-show", "--avcodec-hw=none"
-        )
-        self._player = self._instance.media_player_new()
-        self._player.video_set_mouse_input(False)
-        self._player.video_set_key_input(False)
-
-        # Video surface — must be a plain tk.Frame for a stable NSView handle
-        self._surface = tk.Frame(self, bg="black", width=480, height=270)
-        self._surface.pack(fill="x")
-        self._surface.pack_propagate(False)
-        self._surface.bind("<Map>", self._on_map)
-
-        self._build_controls()
-
-    # ─── controls ────────────────────────────────────────────────
-
-    def _build_controls(self):
+        # ── transport controls ────────────────────────────────────
         ctrl = ctk.CTkFrame(self, fg_color="transparent")
         ctrl.pack(fill="x", pady=(6, 0))
 
@@ -68,9 +61,11 @@ class VideoPlayer(ctk.CTkFrame):
                       command=lambda: self._skip(-5000)).pack(side="left", padx=(0, 3))
         ctk.CTkButton(ctrl, text="◀ 1s", width=64, height=32,
                       command=lambda: self._skip(-1000)).pack(side="left", padx=(0, 3))
-        self._play_btn = ctk.CTkButton(ctrl, text="▶", width=52, height=32,
-                                        command=self.toggle_play)
+
+        self._play_btn = ctk.CTkButton(ctrl, text="▶  Open", width=90, height=32,
+                                        command=self._open_external)
         self._play_btn.pack(side="left", padx=3)
+
         ctk.CTkButton(ctrl, text="1s ▶", width=64, height=32,
                       command=lambda: self._skip(1000)).pack(side="left", padx=(3, 0))
         ctk.CTkButton(ctrl, text="5s ▶▶", width=72, height=32,
@@ -81,170 +76,161 @@ class VideoPlayer(ctk.CTkFrame):
                                        width=120)
         self._time_lbl.pack(side="right", padx=(0, 4))
 
+        # ── seek slider ───────────────────────────────────────────
         self._seek_var = tk.DoubleVar(value=0.0)
         self._seek_slider = ctk.CTkSlider(self, from_=0, to=1,
                                            variable=self._seek_var,
-                                           command=self._on_drag)
+                                           command=self._on_slider_move)
         self._seek_slider.pack(fill="x", pady=(6, 0))
-        self._seek_slider.bind("<ButtonPress-1>", self._on_press)
-        self._seek_slider.bind("<ButtonRelease-1>", self._on_release)
-
-    def _build_controls_stub(self):
-        """Minimal controls when VLC is unavailable."""
-        self._play_btn = ctk.CTkButton(self, text="▶", width=52, height=32,
-                                        state="disabled")
-        self._play_btn.pack(pady=4)
-        self._time_lbl = ctk.CTkLabel(self, text="0:00 / 0:00")
-        self._time_lbl.pack()
-        self._seek_var = tk.DoubleVar(value=0.0)
-        self._seek_slider = ctk.CTkSlider(self, from_=0, to=1,
-                                           variable=self._seek_var, state="disabled")
-        self._seek_slider.pack(fill="x", pady=4)
-
-    # ─── VLC embedding ───────────────────────────────────────────
-
-    def _on_map(self, _=None):
-        self._surface.unbind("<Map>")
-        self.after(60, self._do_embed)
-
-    def _do_embed(self):
-        if not self._player:
-            return
-        self.update_idletasks()
-        handle = self._surface.winfo_id()
-        sys = platform.system()
-        if sys == "Darwin":
-            self._player.set_nsobject(handle)
-        elif sys == "Windows":
-            self._player.set_hwnd(handle)
-        else:
-            self._player.set_xwindow(handle)
-        self._embedded = True
+        self._seek_slider.bind("<ButtonRelease-1>", self._on_slider_release)
 
     # ─── public API ──────────────────────────────────────────────
 
     def load(self, path: str, duration_ms: int = 0):
-        if not self._player:
-            return
-        if not self._embedded:
-            self._do_embed()
-        media = self._instance.media_new(str(path))
-        self._player.set_media(media)
+        self._path = path
         self._dur_ms = duration_ms
-        # Play briefly to render the first frame, then pause
-        self._player.play()
-        self.after(280, self._pause_after_load)
-        self._start_poll()
-
-    def _pause_after_load(self):
-        if self._player:
-            self._player.set_pause(1)
-            self._play_btn.configure(text="▶")
-            if not self._dur_ms:
-                self._dur_ms = max(0, self._player.get_length())
-
-    def play(self):
-        if self._player:
-            self._player.play()
-            self._play_btn.configure(text="⏸")
-
-    def pause(self):
-        if self._player:
-            self._player.set_pause(1)
-            self._play_btn.configure(text="▶")
-
-    def toggle_play(self):
-        if not self._player:
-            return
-        if self._player.is_playing():
-            self.pause()
-        else:
-            self.play()
-
-    def is_playing(self) -> bool:
-        return bool(self._player and self._player.is_playing())
+        self._cur_ms = 0
+        self._seek_var.set(0)
+        self._update_time_label()
+        self._request_frame(0)
 
     def seek(self, ms: int):
-        if self._player and self._dur_ms:
-            self._player.set_time(max(0, min(self._dur_ms, int(ms))))
-
-    def _skip(self, delta_ms: int):
-        if self._player:
-            self.seek(self._player.get_time() + delta_ms)
+        if not self._path:
+            return
+        self._cur_ms = max(0, min(self._dur_ms, int(ms)))
+        if self._dur_ms:
+            self._seek_var.set(self._cur_ms / self._dur_ms)
+        self._update_time_label()
+        self._fire_position()
+        self._request_frame(self._cur_ms)
 
     def get_time_ms(self) -> int:
-        if self._player:
-            t = self._player.get_time()
-            return t if t >= 0 else 0
-        return 0
+        return self._cur_ms
 
     def get_duration_ms(self) -> int:
         return self._dur_ms
 
+    # These are called by edit_tab but are no-ops in frame-scrubber mode
+    def play(self):    pass
+    def pause(self):   pass
+    def toggle_play(self): self._open_external()
+    def is_playing(self) -> bool: return False
+
+    def _skip(self, delta_ms: int):
+        self.seek(self._cur_ms + delta_ms)
+
     # ─── seek slider events ──────────────────────────────────────
 
-    def _on_press(self, _):
-        self._dragging = True
-        self._was_playing = self.is_playing()
-        self.pause()
-
-    def _on_release(self, _):
-        self._dragging = False
-        if self._dur_ms:
-            self.seek(int(self._seek_var.get() * self._dur_ms))
-        if self._was_playing:
-            self.play()
-
-    def _on_drag(self, value):
-        if self._dragging and self._dur_ms:
-            self.seek(int(float(value) * self._dur_ms))
-
-    # ─── poll loop ───────────────────────────────────────────────
-
-    def _start_poll(self):
-        if not self._polling:
-            self._polling = True
-            self._poll()
-
-    def _stop_poll(self):
-        self._polling = False
-        if self._poll_job:
-            self.after_cancel(self._poll_job)
-            self._poll_job = None
-
-    def _poll(self):
-        if not self._polling:
+    def _on_slider_move(self, value):
+        """Called on every slider tick — update time label only (no ffmpeg yet)."""
+        if not self._dur_ms:
             return
+        ms = int(float(value) * self._dur_ms)
+        self._cur_ms = ms
+        self._update_time_label()
+        self._fire_position()
+        # Debounce: wait for slider to stop moving before extracting frame
+        if self._frame_job:
+            self.after_cancel(self._frame_job)
+        self._frame_job = self.after(_DEBOUNCE_MS,
+                                      lambda: self._request_frame(ms))
+
+    def _on_slider_release(self, _):
+        """Guarantee a frame extraction on mouse-up."""
+        if self._frame_job:
+            self.after_cancel(self._frame_job)
+            self._frame_job = None
+        self._request_frame(self._cur_ms)
+
+    # ─── frame extraction ────────────────────────────────────────
+
+    def _request_frame(self, ms: int):
+        if not self._path:
+            return
+        if self._frame_job:
+            self.after_cancel(self._frame_job)
+            self._frame_job = None
+        threading.Thread(target=self._fetch_frame, args=(ms,), daemon=True).start()
+
+    def _fetch_frame(self, ms: int):
+        secs = max(0.0, ms / 1000.0)
         try:
-            ms = self.get_time_ms()
+            result = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-ss", str(secs),
+                    "-i", str(self._path),
+                    "-frames:v", "1",
+                    "-vf", "scale=480:-1",
+                    "-f", "image2pipe",
+                    "-vcodec", "png",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=8,
+            )
+        except Exception:
+            return
 
-            # Detect end-of-media
-            if self._player and VLC_OK:
-                if self._player.get_state() == _vlc.State.Ended:
-                    self._player.stop()
-                    self._play_btn.configure(text="▶")
+        if result.returncode != 0 or not result.stdout:
+            return
 
-            # Update time label
-            self._time_lbl.configure(
-                text=f"{_fmt_ms(ms)} / {_fmt_ms(self._dur_ms)}")
+        if not PIL_OK:
+            return
 
-            # Sync seek slider (only when user is not scrubbing)
-            if not self._dragging and self._dur_ms:
-                self._seek_var.set(ms / self._dur_ms)
+        try:
+            img = Image.open(io.BytesIO(result.stdout))
+            photo = ImageTk.PhotoImage(img)
+            self.after(0, lambda p=photo, t=ms: self._display_frame(p, t))
+        except Exception:
+            pass
 
-            # Fire external callback
-            if self._on_position:
-                self._on_position(ms, self._dur_ms)
-
-            self._poll_job = self.after(_POLL_MS, self._poll)
+    def _display_frame(self, photo: "ImageTk.PhotoImage", ms: int):
+        try:
+            self._photo = photo      # prevent GC
+            self._canvas.delete("all")
+            cw = self._canvas.winfo_width() or 480
+            ch = self._canvas.winfo_height() or 270
+            self._canvas.create_image(cw // 2, ch // 2,
+                                       image=photo, anchor="center")
+            self._fire_position()
         except tk.TclError:
-            pass  # widget was destroyed
+            pass
 
-    def destroy(self):
-        self._stop_poll()
-        if self._player:
+    def _redraw_current(self):
+        """Re-centre the cached frame when the canvas is resized."""
+        if self._photo:
             try:
-                self._player.stop()
-            except Exception:
+                self._canvas.delete("all")
+                cw = self._canvas.winfo_width() or 480
+                ch = self._canvas.winfo_height() or 270
+                self._canvas.create_image(cw // 2, ch // 2,
+                                           image=self._photo, anchor="center")
+            except tk.TclError:
                 pass
-        super().destroy()
+
+    # ─── helpers ─────────────────────────────────────────────────
+
+    def _show_placeholder(self, text: str):
+        self._canvas.delete("all")
+        self._canvas.create_text(
+            240, 135, text=text,
+            fill="#444444",
+            font=("Helvetica", 13),
+        )
+
+    def _update_time_label(self):
+        try:
+            self._time_lbl.configure(
+                text=f"{_fmt_ms(self._cur_ms)} / {_fmt_ms(self._dur_ms)}")
+        except tk.TclError:
+            pass
+
+    def _fire_position(self):
+        if self._on_position:
+            self._on_position(self._cur_ms, self._dur_ms)
+
+    def _open_external(self):
+        """Open the current file in the system default player."""
+        if self._path:
+            subprocess.Popen(["open", str(self._path)])
