@@ -98,6 +98,23 @@ def apply_edits(input_path, output_path, keep_intervals, status_cb=None):
             os.rmdir(tmp)
 
 
+def compress_video(input_path, output_path, target_height, crf=23, status_cb=None):
+    """Re-encode video at a lower resolution and/or quality using libx264."""
+    if status_cb:
+        status_cb(f"Encoding at {target_height}p  (CRF {crf})…")
+    r = subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error",
+         "-i", str(input_path),
+         "-vf", f"scale=-2:{target_height}",
+         "-c:v", "libx264", "-crf", str(crf), "-preset", "fast",
+         "-c:a", "aac", "-b:a", "128k",
+         str(output_path)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip())
+
+
 def _extract(src, dst, start, end):
     r = subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error",

@@ -7,6 +7,7 @@ from pathlib import Path
 import customtkinter as ctk
 
 import downloader
+from compress_tab import CompressTab
 from edit_tab import EditTab
 
 ctk.set_appearance_mode("system")
@@ -26,9 +27,11 @@ class App(ctk.CTk):
         self.tabs.pack(fill="both", expand=True, padx=18, pady=18)
         self.tabs.add("  Download  ")
         self.tabs.add("  Edit Video  ")
+        self.tabs.add("  Compress  ")
 
         self._build_download_tab()
         self._build_edit_tab()
+        self._build_compress_tab()
 
     # ──────────────────────────── Download tab ────────────────────────────
 
@@ -39,7 +42,7 @@ class App(ctk.CTk):
         url_row.pack(fill="x", pady=(10, 0))
         ctk.CTkLabel(url_row, text="URL", width=70, anchor="w").pack(side="left")
         self.url_entry = ctk.CTkEntry(
-            url_row, placeholder_text="https://www.youtube.com/watch?v=…")
+            url_row, placeholder_text="https://…  (YouTube, HLS, direct video links, etc.)")
         self.url_entry.pack(side="left", fill="x", expand=True, padx=(6, 8))
         self.fetch_btn = ctk.CTkButton(
             url_row, text="Fetch Info", width=100, command=self._fetch_info)
@@ -82,7 +85,7 @@ class App(ctk.CTk):
     def _fetch_info(self):
         url = self.url_entry.get().strip()
         if not url:
-            mb.showerror("Error", "Please enter a YouTube URL.")
+            mb.showerror("Error", "Please enter a URL.")
             return
         self.fetch_btn.configure(state="disabled", text="Fetching…")
         self.dl_title.configure(text="Loading…")
@@ -109,7 +112,7 @@ class App(ctk.CTk):
         self.resolution_var.set("0")
         for i, opt in enumerate(fmts):
             ctk.CTkRadioButton(
-                self.res_box, text=f"{opt['height']}p",
+                self.res_box, text=opt.get("label") or f"{opt['height']}p",
                 variable=self.resolution_var, value=str(i),
             ).pack(side="left", padx=18, pady=14)
 
@@ -127,7 +130,7 @@ class App(ctk.CTk):
     def _start_download(self):
         url = self.url_entry.get().strip()
         if not url:
-            mb.showerror("Error", "Please enter a YouTube URL.")
+            mb.showerror("Error", "Please enter a URL.")
             return
         if not self._formats:
             mb.showerror("Error", "Please fetch video info first.")
@@ -184,6 +187,10 @@ class App(ctk.CTk):
     def _build_edit_tab(self):
         tab = self.tabs.tab("  Edit Video  ")
         self._edit_tab = EditTab(tab, root=self)
+
+    def _build_compress_tab(self):
+        tab = self.tabs.tab("  Compress  ")
+        self._compress_tab = CompressTab(tab)
 
 
 def main():
